@@ -1,945 +1,1568 @@
-# Документация по структуре проекта
+# Документация проекта Elias-Fano
 
-## Структура директории `src/`
-
-```
-src/
-├── main.go              # Точка входа приложения
-├── node/                # Пакет для работы с Raft узлами
-│   ├── node.go         # Инициализация и конфигурация Raft
-│   └── storage.go      # Key-Value хранилище и FSM (Finite State Machine)
-└── server/             # HTTP API сервер
-    ├── http.go         # HTTP handlers и роутинг
-    └── http_test.go    # Тесты для HTTP API
-```
+Полное техническое описание реализации алгоритма кодирования Элиаса-Фано с построчным разбором всех файлов проекта.
 
 ---
 
-# src/main.go
+## Содержание
 
-## Назначение
-**Точка входа приложения** - главный файл, который запускает весь процесс:
-- Парсит аргументы командной строки
-- Инициализирует Raft узел
-- Запускает HTTP сервер
-- Обрабатывает присоединение к кластеру
+1. [Введение](#1-введение)
+2. [Теоретическая база](#2-теоретическая-база)
+3. [Построчный разбор файлов](#3-построчный-разбор-файлов)
+   - [3.1 pom.xml](#31-pomxml)
+   - [3.2 EliasFanoCompact.java](#32-eliasfanocompactjava)
+   - [3.3 NaiveSortedLongs.java](#33-naivesortedlongsjava)
+   - [3.4 Main.java](#34-mainjava)
+   - [3.5 EliasFanoBenchmark.java](#35-eliasfanobenchmarkjava)
+4. [Алгоритмы и структуры данных](#4-алгоритмы-и-структуры-данных)
+5. [Примеры использования](#5-примеры-использования)
+6. [Результаты бенчмарков](#6-результаты-бенчмарков)
 
-## Детальный разбор кода
+---
 
-### Импорты
-```go
-package main
+## 1. Введение
 
-import (
-    "fmt"      // Форматирование строк
-    "log"      // Стандартное логирование
-    "os"       // Работа с операционной системой (аргументы командной строки)
-    "time"     // Работа со временем (для задержек)
+### 1.1 Назначение проекта
 
-    "github.com/jessevdk/go-flags"  // Библиотека для парсинга флагов командной строки
+Данный проект демонстрирует реализацию **кодирования Элиаса-Фано** (Elias-Fano encoding) — метода компактного представления монотонно возрастающих последовательностей целых чисел.
 
-    "go-raft/src/node"    // Наш пакет с логикой Raft узла
-    "go-raft/src/server"  // Наш пакет с HTTP API
-)
+### 1.2 Область применения
+
+Elias-Fano широко используется в:
+
+| Область | Применение |
+|---------|------------|
+| **Поисковые системы** | Сжатие posting lists (списков документов, содержащих слово) |
+| **Базы данных** | Компактные индексы для колоночных хранилищ |
+| **Биоинформатика** | Геномные индексы, хранение позиций k-меров |
+| **Графы** | Сжатое представление списков смежности |
+| **Сетевой анализ** | Хранение IP-адресов, временных меток |
+
+### 1.3 Сравнение с альтернативами
+
+| Структура | Память | Доступ O(?) | Поиск O(?) | Особенности |
+|-----------|--------|-------------|------------|-------------|
+| `long[]` | 64 бит/элемент | O(1) | O(log n) | Максимальная скорость |
+| **Elias-Fano** | ~2 бит/элемент | O(K) | O(K log n) | Минимальная память |
+| Delta encoding | ~log(gap) бит | O(n) | O(n) | Только последовательный доступ |
+| Golomb coding | ~1.5 бит/элемент | O(n) | O(n) | Сложная декомпрессия |
+
+**Вывод**: Elias-Fano — оптимальный баланс между сжатием и произвольным доступом.
+
+---
+
+## 2. Теоретическая база
+
+### 2.1 Принцип кодирования
+
+Пусть дана монотонно возрастающая последовательность из `n` неотрицательных целых чисел с максимальным значением `max`.
+
+Каждое число `v` разбивается на две части:
+
+```
+v = (hi << L) | lo
 ```
 
-### Структура Opts - аргументы командной строки
-```go
-type Opts struct {
-    BindAddress string `long:"bind" env:"BIND" default:"127.0.0.1:3000" description:"ip:port to bind for a node"`
-    // Адрес, на котором узел будет слушать Raft протокол
-    // --bind 127.0.0.1:4001 или переменная окружения BIND
+где:
+- **L** = ⌊log₂(max/n)⌋ — количество "нижних" бит
+- **lo** = v & ((1 << L) - 1) — младшие L бит
+- **hi** = v >> L — старшие биты
 
-    JoinAddress string `long:"join" env:"JOIN" default:"" description:"ip:port to join for a node"`
-    // HTTP адрес лидера кластера для присоединения нового узла
-    // --join http://127.0.0.1:4001/cluster/join/ или переменная окружения JOIN
+### 2.2 Формула вычисления L
 
-    Bootstrap bool `long:"bootstrap" env:"BOOTSTRAP" description:"bootstrap a cluster"`
-    // Флаг для создания нового кластера (первый узел)
-    // --bootstrap или переменная окружения BOOTSTRAP=true
+```
+L = ⌊log₂(u/n)⌋
+```
 
-    DataDir string `long:"datadir" env:"DATA_DIR" default:"/tmp/data/" description:"Where to store system data"`
-    // Директория для хранения данных Raft (логи, снимки)
-    // --datadir /tmp/node1/ или переменная окружения DATA_DIR
+где `u = max + 1` — размер "вселенной" (universe).
+
+**Интуиция**: L выбирается так, чтобы верхние части `hi` в среднем увеличивались на 1 между соседними элементами.
+
+### 2.3 Хранение нижних битов
+
+Нижние биты всех элементов упаковываются последовательно в массив `long[]`:
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│  L бит  │  L бит  │  L бит  │  L бит  │  L бит  │  L бит  │... │
+│ elem[0] │ elem[1] │ elem[2] │ elem[3] │ elem[4] │ elem[5] │    │
+└────────────────────────────────────────────────────────────────┘
+          ↑                   ↑
+   границы не выравниваются по 64 битам
+```
+
+**Размер**: ровно `n × L` бит.
+
+### 2.4 Хранение верхних битов (унарное кодирование)
+
+Верхние биты кодируются в BitSet с использованием **унарного кодирования**:
+
+Для элемента с индексом `i` и верхней частью `hi`:
+- Устанавливаем единицу в позицию `hi + i`
+
+```
+Пример: hi = [1, 2, 4, 6, 7] для i = [0, 1, 2, 3, 4]
+
+Позиции единиц:
+  i=0: 1+0 = 1
+  i=1: 2+1 = 3
+  i=2: 4+2 = 6
+  i=3: 6+3 = 9
+  i=4: 7+4 = 11
+
+BitSet: 0 1 0 1 0 0 1 0 0 1 0 1
+        0 1 2 3 4 5 6 7 8 9 10 11
+```
+
+**Свойство**: количество нулей перед i-й единицей равно `hi[i]`.
+
+### 2.5 Операция select1
+
+`select1(i)` — найти позицию i-й единицы в BitSet.
+
+**Декодирование**:
+```
+pos = select1(i)
+hi = pos - i
+lo = readLower(i)
+value = (hi << L) | lo
+```
+
+### 2.6 Оптимизация select1 с checkpoint'ами
+
+Линейный поиск слишком медленный для больших n. Решение — сохранять позиции каждой K-й единицы:
+
+```
+oneCheckpointPos[0] = позиция 0-й единицы
+oneCheckpointPos[1] = позиция 512-й единицы
+oneCheckpointPos[2] = позиция 1024-й единицы
+...
+```
+
+Теперь `select1(i)` ищет максимум K шагов от ближайшего checkpoint'а.
+
+### 2.7 Асимптотическая сложность
+
+| Операция | Сложность | Описание |
+|----------|-----------|----------|
+| Построение | O(n) | Один проход по данным |
+| get(i) | O(K) | select1 + битовые операции |
+| countLessThan(x) | O(K log n) | Бинарный поиск с get() |
+| Память | O(n) бит | ~2n + n/K × 32 бит |
+
+### 2.8 Теоретический минимум памяти
+
+Информационно-теоретический минимум для хранения возрастающей последовательности:
+
+```
+log₂(C(u, n)) ≈ n × log₂(u/n) + O(n) бит
+```
+
+Elias-Fano использует:
+```
+n × L + 2n + checkpoints ≈ 2n + n × log₂(u/n) бит
+```
+
+Это **оптимально** с точностью до константы!
+
+---
+
+## 3. Построчный разбор файлов
+
+### 3.1 pom.xml
+
+Файл конфигурации Maven для управления зависимостями и сборкой проекта.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+```
+**Строка 1**: XML-заголовок. Указывает версию XML (1.0) и кодировку файла (UTF-8).
+
+```xml
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+```
+**Строки 2-4**: Корневой элемент `<project>` с XML namespace'ами:
+- `xmlns` — основной namespace Maven POM
+- `xmlns:xsi` — namespace для XML Schema Instance
+- `xsi:schemaLocation` — URL схемы для валидации XML
+
+```xml
+    <modelVersion>4.0.0</modelVersion>
+```
+**Строка 5**: Версия модели POM. Всегда `4.0.0` для Maven 2 и 3.
+
+```xml
+    <groupId>org.example</groupId>
+    <artifactId>hasd-last</artifactId>
+    <version>1.0-SNAPSHOT</version>
+```
+**Строки 7-9**: Координаты артефакта (уникальный идентификатор проекта):
+- `groupId` — организация или группа проектов (обычно обратный домен)
+- `artifactId` — имя проекта/модуля
+- `version` — версия. `SNAPSHOT` означает "в разработке"
+
+```xml
+    <properties>
+        <maven.compiler.source>11</maven.compiler.source>
+        <maven.compiler.target>11</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <jmh.version>1.37</jmh.version>
+    </properties>
+```
+**Строки 11-16**: Свойства проекта (переменные):
+- `maven.compiler.source` — версия исходного кода Java (11)
+- `maven.compiler.target` — версия байткода для компиляции (11)
+- `project.build.sourceEncoding` — кодировка исходных файлов
+- `jmh.version` — версия JMH, вынесена в переменную для удобства обновления
+
+```xml
+    <dependencies>
+        <dependency>
+            <groupId>org.openjdk.jmh</groupId>
+            <artifactId>jmh-core</artifactId>
+            <version>${jmh.version}</version>
+        </dependency>
+```
+**Строки 18-23**: Первая зависимость — ядро JMH (Java Microbenchmark Harness):
+- `${jmh.version}` — подстановка значения из properties
+- Scope по умолчанию `compile` — доступна при компиляции и выполнении
+
+```xml
+        <dependency>
+            <groupId>org.openjdk.jmh</groupId>
+            <artifactId>jmh-generator-annprocess</artifactId>
+            <version>${jmh.version}</version>
+            <scope>provided</scope>
+        </dependency>
+    </dependencies>
+```
+**Строки 24-29**: Вторая зависимость — генератор JMH для аннотаций:
+- `scope=provided` — нужна только при компиляции, не включается в runtime
+- Генерирует вспомогательный код для `@Benchmark` методов
+
+```xml
+</project>
+```
+**Строка 32**: Закрывающий тег проекта.
+
+---
+
+### 3.2 EliasFanoCompact.java
+
+Основной класс, реализующий кодирование Элиаса-Фано.
+
+#### Импорты и объявление класса
+
+```java
+package org.example;
+```
+**Строка 1**: Объявление пакета. Все классы в `src/main/java/org/example/` принадлежат этому пакету.
+
+```java
+import java.util.BitSet;
+import java.util.List;
+```
+**Строки 3-4**: Импорты:
+- `BitSet` — динамический битовый вектор для хранения upper bits
+- `List` — интерфейс для приёма входной последовательности
+
+```java
+public class EliasFanoCompact {
+```
+**Строка 6**: Объявление публичного класса. Имя отражает назначение — компактное представление Elias-Fano.
+
+#### Поля класса
+
+```java
+    private final int n;
+```
+**Строка 7**: Количество элементов в последовательности. `final` — неизменяемое после инициализации.
+
+```java
+    private final long max;
+```
+**Строка 8**: Максимальное значение в последовательности (последний элемент, т.к. отсортировано).
+
+```java
+    private final int L;
+```
+**Строка 9**: Количество "нижних" бит на каждый элемент. Ключевой параметр кодирования.
+
+```java
+    private final long lowerMask;
+```
+**Строка 10**: Битовая маска для извлечения L младших бит: `(1L << L) - 1`. Например, для L=3: `0b111 = 7`.
+
+```java
+    private final long[] lowerPacked;
+```
+**Строка 12**: Массив, содержащий упакованные нижние биты всех элементов. Каждый элемент занимает ровно L бит, границы не выравниваются.
+
+```java
+    private final BitSet upper;
+```
+**Строка 14**: Битовый вектор для верхних битов в унарном кодировании.
+
+```java
+    private static final int K = 512;
+```
+**Строка 16**: Константа — размер блока для checkpoint'ов. Каждые K элементов сохраняем позицию для ускорения select1. Значение 512 — компромисс между памятью и скоростью.
+
+```java
+    private final int[] oneCheckpointPos;
+```
+**Строка 17**: Массив позиций каждой K-й единицы в upper BitSet. Размер: ⌈n/K⌉.
+
+#### Конструктор
+
+```java
+    public EliasFanoCompact(List<Long> seq) {
+```
+**Строка 19**: Конструктор принимает `List<Long>` — отсортированную последовательность.
+
+```java
+        validate(seq);
+```
+**Строка 20**: Вызов приватного метода валидации. Проверяет: не null, не пустой, все элементы неотрицательны, последовательность неубывающая.
+
+```java
+        this.n = seq.size();
+```
+**Строка 21**: Сохраняем размер последовательности.
+
+```java
+        this.max = seq.get(n - 1);
+```
+**Строка 22**: Максимум — последний элемент (последовательность отсортирована).
+
+```java
+        if (n == 0) throw new IllegalArgumentException("Sequence must be non-empty");
+```
+**Строка 24**: Дополнительная проверка (хотя validate уже проверяет). Защита от пустой последовательности.
+
+```java
+        long u = max + 1;
+```
+**Строка 26**: Размер "вселенной" — количество возможных значений от 0 до max включительно.
+
+```java
+        long div = Math.max(1L, u / n);
+```
+**Строка 27**: Среднее расстояние между элементами. `Math.max(1L, ...)` защищает от деления на 0 и случая когда u < n.
+
+```java
+        this.L = (div <= 1) ? 0 : (63 - Long.numberOfLeadingZeros(div));
+```
+**Строка 28**: Вычисление L = ⌊log₂(div)⌋:
+- `Long.numberOfLeadingZeros(div)` — количество нулей слева в 64-битном представлении
+- `63 - ...` — позиция старшего единичного бита = floor(log₂)
+- Если div ≤ 1, используем L=0 (все биты идут в upper часть)
+
+```java
+        this.lowerMask = (L == 0) ? 0L : ((1L << L) - 1);
+```
+**Строка 29**: Создание маски из L единиц. Для L=0 маска пустая.
+
+```java
+        int totalLowerBits = n * L;
+```
+**Строка 31**: Общее количество бит в нижней части.
+
+```java
+        this.lowerPacked = new long[(totalLowerBits + 63) >>> 6];
+```
+**Строка 32**: Выделение массива для упакованных бит:
+- `>>> 6` эквивалентно делению на 64
+- `+ 63` обеспечивает округление вверх
+- Формула: ⌈totalLowerBits / 64⌉
+
+```java
+        this.upper = new BitSet();
+```
+**Строка 34**: Создание пустого BitSet. Он динамически расширяется при set().
+
+```java
+        this.oneCheckpointPos = new int[(n + K - 1) / K];
+```
+**Строка 35**: Массив checkpoint'ов размером ⌈n/K⌉.
+
+```java
+        for (int i = 0; i < n; i++) {
+```
+**Строка 37**: Цикл по всем элементам для заполнения структуры.
+
+```java
+            long v = seq.get(i);
+```
+**Строка 38**: Получаем i-й элемент последовательности.
+
+```java
+            long lo = (L == 0) ? 0 : (v & lowerMask);
+```
+**Строка 40**: Извлекаем нижние L бит. Если L=0, нижняя часть пустая.
+
+```java
+            writeLower(i, lo);
+```
+**Строка 41**: Записываем нижние биты в упакованный массив (см. метод writeLower ниже).
+
+```java
+            long hi = (L == 0) ? v : (v >>> L);
+```
+**Строка 43**: Извлекаем верхние биты сдвигом вправо. Если L=0, всё значение идёт в hi.
+
+```java
+            long posLong = hi + (long) i;
+```
+**Строка 45**: Вычисляем позицию единицы в upper BitSet по формуле: pos = hi + i.
+
+```java
+            if (posLong > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("upper bitvector too large for BitSet: pos=" + posLong);
+            }
+```
+**Строки 46-48**: Проверка переполнения. Java BitSet использует int для индексов.
+
+```java
+            int pos = (int) posLong;
+            upper.set(pos);
+```
+**Строки 49-50**: Устанавливаем единицу в позиции pos.
+
+```java
+            if (i % K == 0) {
+                oneCheckpointPos[i / K] = pos;
+            }
+```
+**Строки 52-54**: Каждые K элементов сохраняем позицию единицы для ускорения select1.
+
+```java
+        }
+    }
+```
+**Строки 55-56**: Конец цикла и конструктора.
+
+#### Геттеры
+
+```java
+    public int size() { return n; }
+    public long max() { return max; }
+    public int lowerBitsCount() { return L; }
+```
+**Строки 58-60**: Простые геттеры для основных параметров.
+
+#### Метод get(i) — декодирование элемента
+
+```java
+    public long get(int i) {
+```
+**Строка 62**: Публичный метод для получения i-го элемента.
+
+```java
+        if (i < 0 || i >= n) throw new IndexOutOfBoundsException("Index: " + i + ", Size: " + n);
+```
+**Строка 63**: Проверка границ индекса.
+
+```java
+        int pos1 = select1(i);
+```
+**Строка 65**: Находим позицию i-й единицы в upper BitSet.
+
+```java
+        long hi = (long) pos1 - i;
+```
+**Строка 66**: Восстанавливаем верхние биты: hi = pos - i (обратная формула к pos = hi + i).
+
+```java
+        long lo = readLower(i);
+```
+**Строка 67**: Читаем нижние L бит из упакованного массива.
+
+```java
+        return (hi << L) | lo;
+```
+**Строка 69**: Собираем значение: value = hi × 2^L + lo.
+
+```java
+    }
+```
+**Строка 70**: Конец метода.
+
+#### Метод countLessThan — бинарный поиск
+
+```java
+    public int countLessThan(long x) {
+```
+**Строка 72**: Возвращает количество элементов, строго меньших x.
+
+```java
+        int lo = 0, hi = n;
+```
+**Строка 73**: Инициализация границ поиска. `lo` включительно, `hi` исключительно.
+
+```java
+        while (lo < hi) {
+```
+**Строка 74**: Цикл бинарного поиска.
+
+```java
+            int mid = (lo + hi) >>> 1;
+```
+**Строка 75**: Вычисление середины. `>>> 1` вместо `/ 2` для защиты от переполнения (хотя для int это редко критично).
+
+```java
+            long v = get(mid);
+```
+**Строка 76**: Получаем элемент в середине. **Важно**: каждый вызов get() требует декомпрессии!
+
+```java
+            if (v < x) lo = mid + 1;
+            else hi = mid;
+```
+**Строки 77-78**: Сужение диапазона поиска.
+
+```java
+        }
+        return lo;
+```
+**Строки 79-80**: Возвращаем позицию первого элемента ≥ x, что равно количеству элементов < x.
+
+```java
+    }
+```
+**Строка 81**: Конец метода.
+
+#### Метод approxBytes — оценка памяти
+
+```java
+    public long approxBytes() {
+```
+**Строка 83**: Возвращает приблизительный размер структуры в байтах.
+
+```java
+        long lowerBytes = (long) lowerPacked.length * 8;
+```
+**Строка 84**: Размер массива нижних бит. Каждый long = 8 байт.
+
+```java
+        long upperBytes = ((upper.length() + 63L) >>> 6) * 8;
+```
+**Строка 85**: Размер BitSet:
+- `upper.length()` — позиция старшего установленного бита + 1
+- Округляем до 64 бит и конвертируем в байты
+
+```java
+        long checkpointBytes = (long) oneCheckpointPos.length * 4;
+```
+**Строка 86**: Размер массива checkpoint'ов. Каждый int = 4 байта.
+
+```java
+        return lowerBytes + upperBytes + checkpointBytes;
+```
+**Строка 87**: Суммарный размер.
+
+```java
+    }
+```
+**Строка 88**: Конец метода.
+
+#### Метод select1 — поиск i-й единицы
+
+```java
+    private int select1(int i) {
+```
+**Строка 90**: Приватный метод. Возвращает позицию i-й единицы (0-индексация).
+
+```java
+        int block = i / K;
+        int offset = i % K;
+```
+**Строки 91-92**: Определяем блок checkpoint'а и смещение внутри блока.
+
+```java
+        int pos = oneCheckpointPos[block];
+```
+**Строка 94**: Начинаем с сохранённой позиции (block × K)-й единицы.
+
+```java
+        if (offset == 0) return pos;
+```
+**Строка 95**: Если ровно на границе блока — позиция уже известна.
+
+```java
+        for (int t = 0; t < offset; t++) {
+            pos = upper.nextSetBit(pos + 1);
+```
+**Строки 97-98**: Линейный поиск следующих единиц. `nextSetBit(pos + 1)` находит первую единицу после позиции pos.
+
+```java
+            if (pos < 0) throw new IllegalStateException("select1 failed for i=" + i);
+```
+**Строка 99**: Защита от ошибки — единица должна быть найдена.
+
+```java
+        }
+        return pos;
+```
+**Строки 100-101**: Возвращаем найденную позицию.
+
+```java
+    }
+```
+**Строка 102**: Конец метода.
+
+#### Метод writeLower — запись нижних бит
+
+```java
+    private void writeLower(int idx, long value) {
+```
+**Строка 104**: Записывает L бит значения value в позицию idx.
+
+```java
+        if (L == 0) return;
+```
+**Строка 105**: Если L=0, нечего записывать.
+
+```java
+        int bitPos = idx * L;
+```
+**Строка 106**: Позиция первого бита в общем потоке бит.
+
+```java
+        int word = bitPos >>> 6;
+```
+**Строка 107**: Номер 64-битного слова (деление на 64).
+
+```java
+        int shift = bitPos & 63;
+```
+**Строка 108**: Смещение внутри слова (остаток от деления на 64).
+
+```java
+        lowerPacked[word] |= (value << shift);
+```
+**Строка 110**: Записываем биты в текущее слово. `|=` объединяет с существующими битами.
+
+```java
+        int spill = shift + L - 64;
+```
+**Строка 112**: Сколько бит "вылезло" за границу слова.
+
+```java
+        if (spill > 0) {
+            lowerPacked[word + 1] |= (value >>> (L - spill));
+        }
+```
+**Строки 113-115**: Если есть "перелив", записываем оставшиеся биты в следующее слово.
+
+```java
+    }
+```
+**Строка 116**: Конец метода.
+
+#### Метод readLower — чтение нижних бит
+
+```java
+    private long readLower(int idx) {
+```
+**Строка 118**: Читает L бит из позиции idx.
+
+```java
+        if (L == 0) return 0;
+```
+**Строка 119**: Если L=0, возвращаем 0.
+
+```java
+        int bitPos = idx * L;
+        int word = bitPos >>> 6;
+        int shift = bitPos & 63;
+```
+**Строки 120-122**: Вычисляем позицию (аналогично writeLower).
+
+```java
+        long v = lowerPacked[word] >>> shift;
+```
+**Строка 124**: Читаем слово и сдвигаем нужные биты к младшим позициям.
+
+```java
+        int spill = shift + L - 64;
+        if (spill > 0) {
+            v |= (lowerPacked[word + 1] << (64 - shift));
+        }
+```
+**Строки 126-129**: Если биты пересекают границу слова, добираем из следующего.
+
+```java
+        return v & lowerMask;
+```
+**Строка 130**: Маскируем лишние биты, оставляя только L младших.
+
+```java
+    }
+```
+**Строка 131**: Конец метода.
+
+#### Метод validate — валидация входных данных
+
+```java
+    private static void validate(List<Long> seq) {
+```
+**Строка 133**: Статический метод проверки входной последовательности.
+
+```java
+        if (seq == null || seq.isEmpty()) throw new IllegalArgumentException("Sequence must be non-empty");
+```
+**Строка 134**: Проверка на null и пустоту.
+
+```java
+        long prev = -1;
+```
+**Строка 135**: Предыдущее значение для проверки упорядоченности. -1 меньше любого неотрицательного.
+
+```java
+        for (int i = 0; i < seq.size(); i++) {
+            Long obj = seq.get(i);
+```
+**Строки 136-137**: Итерация по элементам.
+
+```java
+            if (obj == null) throw new IllegalArgumentException("null at " + i);
+```
+**Строка 138**: Проверка на null-элементы.
+
+```java
+            long v = obj;
+```
+**Строка 139**: Автораспаковка Long → long.
+
+```java
+            if (v < 0) throw new IllegalArgumentException("negative at " + i);
+```
+**Строка 140**: Проверка неотрицательности.
+
+```java
+            if (i > 0 && v < prev) throw new IllegalArgumentException("not non-decreasing at " + i);
+```
+**Строка 141**: Проверка неубывания (допускаются одинаковые соседние элементы).
+
+```java
+            prev = v;
+        }
+    }
 }
 ```
+**Строки 142-145**: Обновление prev и конец метода/класса.
 
-### Функция main() - главная точка входа
-```go
-func main() {
-    // Шаг 1: Создание парсера аргументов командной строки
-    var opts Opts
-    p := flags.NewParser(&opts, flags.Default)
-    if _, err := p.ParseArgs(os.Args[1:]); err != nil {
-        log.Panicln(err)  // Выход с ошибкой при неправильных аргументах
+---
+
+### 3.3 NaiveSortedLongs.java
+
+Простая реализация хранения отсортированных чисел в массиве для сравнения производительности.
+
+```java
+package org.example;
+import java.util.Arrays;
+```
+**Строки 1-2**: Пакет и импорт для binarySearch.
+
+```java
+public class NaiveSortedLongs {
+    private final long[] a;
+```
+**Строки 4-5**: Класс с единственным полем — массивом long.
+
+```java
+    public NaiveSortedLongs(long[] sorted) {
+        this.a = sorted;
+    }
+```
+**Строки 7-9**: Конструктор сохраняет ссылку на массив (не копирует!).
+
+```java
+    public long get(int i) { return a[i]; }
+```
+**Строка 11**: Прямой доступ к элементу. O(1), максимально быстро.
+
+```java
+    public int countLessThan(long x) {
+        int pos = Arrays.binarySearch(a, x);
+```
+**Строки 13-14**: Бинарный поиск стандартной библиотеки.
+
+```java
+        if (pos >= 0) {
+            while (pos > 0 && a[pos-1] == x) pos--;
+            return pos;
+```
+**Строки 15-17**: Если элемент найден, ищем первое вхождение (для дубликатов).
+
+```java
+        } else {
+            return -pos - 1;
+        }
+```
+**Строки 18-20**: Если не найден, `Arrays.binarySearch` возвращает `-(insertion_point) - 1`. Преобразуем обратно.
+
+```java
     }
 
-    // Шаг 2: Логирование используемой директории для данных
-    log.Printf("[INFO] '%s' is used to store files of the node", opts.DataDir)
-
-    // Шаг 3: Создание конфигурации для Raft узла
-    config := node.Config{
-        BindAddress:    opts.BindAddress,    // Адрес для Raft протокола
-        NodeIdentifier: opts.BindAddress,    // Уникальный ID узла (используется адрес)
-        JoinAddress:    opts.JoinAddress,    // Адрес лидера для присоединения
-        DataDir:        opts.DataDir,        // Директория для данных
-        Bootstrap:      opts.Bootstrap,      // Создать новый кластер?
+    public long approxBytes() {
+        return (long)a.length * 8;
     }
+}
+```
+**Строки 23-26**: Размер в байтах: n элементов × 8 байт на long.
 
-    // Шаг 4: Инициализация Raft узла и хранилища
-    storage, err := node.NewRStorage(&config)
-    if err != nil {
-        log.Panic(err)  // Выход при ошибке инициализации
-    }
+---
 
-    // Шаг 5: Логирование успешного запуска узла
-    msg := fmt.Sprintf("[INFO] Started node=%s", storage.RaftNode)
-    log.Println(msg)
+### 3.4 Main.java
 
-    // Шаг 6: Запуск горутины для периодического вывода статуса узла
-    go printStatus(storage)
-    // Эта горутина будет работать в фоне и каждые 2 секунды выводить статус
+Демонстрационный класс с проверкой корректности и сравнением размеров.
 
-    // Шаг 7: Присоединение к существующему кластеру (если указан JoinAddress)
-    if config.JoinAddress != "" {
-        // Бесконечный цикл попыток присоединения
-        for 1 == 1 {
-            time.Sleep(time.Second * 1)  // Пауза 1 секунда между попытками
-            
-            err := storage.JoinCluster(config.JoinAddress)
-            if err != nil {
-                // Ошибка присоединения - выводим в лог и пробуем снова
-                log.Printf("[ERROR] Can't join the cluster: %+v", err)
-            } else {
-                // Успешное присоединение - выходим из цикла
-                break
+```java
+package org.example;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+```
+**Строки 1-5**: Пакет и импорты для работы со списками и генератором случайных чисел.
+
+```java
+public class Main {
+
+    public static void main(String[] args) {
+```
+**Строки 7-9**: Точка входа приложения.
+
+```java
+        int n = 1_000_000;
+        long max = 1_000_000_000L;
+```
+**Строки 10-11**: Параметры: 1 миллион элементов. Переменная max объявлена, но не используется напрямую.
+
+```java
+        List<Long> seq = new ArrayList<>(n);
+        Random rnd = new Random(1);
+```
+**Строки 13-14**: Создание списка с начальной ёмкостью n. Генератор с фиксированным seed=1 для воспроизводимости.
+
+```java
+        long cur = 0;
+        for (int i = 0; i < n; i++) {
+            cur += rnd.nextInt(3) + 1;
+            seq.add(cur);
+        }
+```
+**Строки 16-20**: Генерация монотонной последовательности:
+- Каждый следующий элемент больше предыдущего на 1-3
+- Это создаёт "плотную" последовательность
+
+```java
+        long[] naiveArr = new long[n];
+        for (int i = 0; i < n; i++) naiveArr[i] = seq.get(i);
+```
+**Строки 22-23**: Копирование в массив для NaiveSortedLongs.
+
+```java
+        System.out.println("Building structures...");
+        EliasFanoCompact ef = new EliasFanoCompact(seq);
+        NaiveSortedLongs naive = new NaiveSortedLongs(naiveArr);
+```
+**Строки 25-27**: Создание обеих структур данных.
+
+```java
+        System.out.println("n = " + n);
+        System.out.println("max = " + ef.max());
+        System.out.println();
+```
+**Строки 29-31**: Вывод базовой информации.
+
+```java
+        long naiveBytes = naive.approxBytes();
+        long efBytes = ef.approxBytes();
+
+        System.out.println("Naive long[] bytes: " + naiveBytes);
+        System.out.println("Elias–Fano bytes:   " + efBytes);
+        System.out.println();
+```
+**Строки 33-38**: Сравнение размеров в байтах.
+
+```java
+        System.out.printf("Naive bits/elem: %.2f%n", (naiveBytes * 8.0) / n);
+        System.out.printf("EF bits/elem:    %.2f%n", (efBytes * 8.0) / n);
+```
+**Строки 40-41**: Вывод в битах на элемент. Ожидается ~64 для naive и ~2-3 для EF.
+
+```java
+        for (int i = 0; i < 10; i++) {
+            int idx = rnd.nextInt(n);
+            if (ef.get(idx) != naive.get(idx)) {
+                throw new AssertionError("Mismatch at " + idx);
             }
         }
-    }
-
-    // Шаг 8: Запуск HTTP сервера (блокирующий вызов - программа работает до остановки)
-    server.RunHTTPServer(storage)
-    // После этого вызова программа будет работать, пока не будет остановлена
-}
 ```
+**Строки 43-48**: Проверка корректности на 10 случайных индексах.
 
-### Функция printStatus() - вывод статуса узла
-```go
-func printStatus(s *node.RStorage) {
-    for 1 == 1 {  // Бесконечный цикл
-        // Вывод текущего состояния узла и адреса лидера
-        log.Printf("[DEBUG] state=%s leader=%s", 
-            s.RaftNode.State(),   // Leader, Follower или Candidate
-            s.RaftNode.Leader())  // Адрес текущего лидера кластера
-        
-        time.Sleep(time.Second * 2)  // Пауза 2 секунды перед следующим выводом
+```java
+        System.out.println("\nOK: correctness check passed");
     }
 }
 ```
+**Строки 50-52**: Сообщение об успехе и конец программы.
 
 ---
 
-# src/node/node.go
+### 3.5 EliasFanoBenchmark.java
 
-## Назначение
-**Инициализация и управление Raft узлом:**
-- Создание и настройка Raft конфигурации
-- Настройка транспорта для связи между узлами
-- Создание хранилищ для логов и снимков
-- Управление кластером (добавление узлов, присоединение)
+JMH бенчмарки для измерения производительности.
 
-## Детальный разбор кода
+#### Импорты
 
-### Структура Config - конфигурация узла
-```go
-type Config struct {
-    BindAddress    string  // Сетевой адрес для Raft протокола (например, "127.0.0.1:4001")
-    NodeIdentifier string  // Уникальный идентификатор узла в кластере
-    JoinAddress    string  // HTTP адрес лидера для присоединения к кластеру
-    DataDir        string  // Директория для хранения данных Raft (логи, снимки)
-    Bootstrap      bool    // Флаг создания нового кластера (true = первый узел)
-}
+```java
+package org.example.benchmark;
+
+import org.example.EliasFanoCompact;
+import org.example.NaiveSortedLongs;
+import org.openjdk.jmh.annotations.*;
+import org.openjdk.jmh.results.RunResult;
+import org.openjdk.jmh.runner.Runner;
+import org.openjdk.jmh.runner.RunnerException;
+import org.openjdk.jmh.runner.options.Options;
+import org.openjdk.jmh.runner.options.OptionsBuilder;
+
+import java.io.FileWriter;
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.util.Collection;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.TimeUnit;
 ```
+**Строки 1-20**: Импорты:
+- Классы проекта (EliasFanoCompact, NaiveSortedLongs)
+- JMH аннотации и классы для запуска
+- I/O для сохранения результатов
+- Стандартные коллекции
 
-### Функция NewRStorage() - создание нового Raft узла
-```go
-func NewRStorage(config *Config) (*RStorage, error) {
-    // Шаг 1: Инициализация структуры хранилища
-    rstorage := RStorage{
-        storage: map[string]string{},  // Пустое key-value хранилище
-        config:  *config,              // Сохранение конфигурации
-    }
+#### Аннотации класса
 
-    // Шаг 2: Создание директории для данных, если её нет
-    if err := os.MkdirAll(config.DataDir, 0700); err != nil {
-        // 0700 = права доступа: владелец может читать/писать/выполнять
-        return nil, err
-    }
-
-    // Шаг 3: Создание логгера для Raft (используется hclog вместо стандартного log)
-    logger := hclog.New(&hclog.LoggerOptions{
-        Name:  "raft",      // Имя логгера (будет в каждом сообщении)
-        Level: hclog.Debug, // Уровень логирования (Debug = все сообщения)
-    })
-
-    // Шаг 4: Создание конфигурации Raft с настройками по умолчанию
-    raftConfig := raft.DefaultConfig()
-    raftConfig.LocalID = raft.ServerID(config.NodeIdentifier)  // Уникальный ID узла
-    raftConfig.Logger = logger                                   // Логгер для Raft
-
-    // Шаг 5: Создание транспорта для сетевого взаимодействия
-    transport, err := raftTransport(config.BindAddress)
-    if err != nil {
-        return nil, err
-    }
-    // Transport обеспечивает TCP соединение между узлами для:
-    // - Heartbeat сообщений от лидера
-    // - AppendEntries для репликации логов
-    // - RequestVote для выборов лидера
-
-    // Шаг 6: Создание хранилища для снимков состояния (snapshots)
-    snapshotStore, err := raft.NewFileSnapshotStore(config.DataDir, 1, os.Stdout)
-    if err != nil {
-        return nil, err
-    }
-    // Snapshots - это снимки состояния хранилища в определенный момент времени
-    // Используются для быстрого восстановления и уменьшения размера логов
-
-    // Шаг 7: Создание хранилища для логов Raft (BoltDB)
-    logStore, err := rbolt.NewBoltStore(filepath.Join(config.DataDir, "raft-log.bolt"))
-    if err != nil {
-        return nil, err
-    }
-    // LogStore хранит все записи лога Raft (команды для FSM)
-    // BoltDB - это embedded база данных на основе B+ деревьев
-
-    // Шаг 8: Создание стабильного хранилища (метаданные Raft)
-    stableStore, err := rbolt.NewBoltStore(filepath.Join(config.DataDir, "raft-stable.bolt"))
-    if err != nil {
-        return nil, err
-    }
-    // StableStore хранит метаданные:
-    // - Текущий term (номер выбора лидера)
-    // - За кого узел проголосовал в последних выборах
-    // - Индекс последнего применённого лога
-
-    // Шаг 9: Создание экземпляра Raft
-    raftNode, err := raft.NewRaft(
-        raftConfig,      // Конфигурация
-        &rstorage,       // FSM (Finite State Machine) - наше хранилище
-        logStore,        // Хранилище логов
-        stableStore,     // Стабильное хранилище метаданных
-        snapshotStore,   // Хранилище снимков
-        transport,       // Транспорт для сети
-    )
-    if err != nil {
-        return nil, err
-    }
-
-    // Шаг 10: Bootstrap кластера (если это первый узел)
-    if config.Bootstrap {
-        configuration := raft.Configuration{
-            Servers: []raft.Server{
-                {
-                    ID:      raftConfig.LocalID,           // ID этого узла
-                    Address: transport.LocalAddr(),        // Адрес этого узла
-                },
-            },
-        }
-        raftNode.BootstrapCluster(configuration)
-        // Это создает начальную конфигурацию кластера с одним узлом
-        // Только первый узел должен использовать bootstrap
-    }
-
-    // Шаг 11: Сохранение экземпляра Raft в структуре хранилища
-    rstorage.RaftNode = raftNode
-
-    return &rstorage, nil
-}
+```java
+@BenchmarkMode(Mode.AverageTime)
 ```
+**Строка 22**: Режим измерения — среднее время выполнения операции.
 
-### Функция raftTransport() - создание TCP транспорта
-```go
-func raftTransport(bindAddr string) (*raft.NetworkTransport, error) {
-    // Разбор сетевого адреса (например, "127.0.0.1:4001")
-    address, err := net.ResolveTCPAddr("tcp", bindAddr)
-    if err != nil {
-        return nil, err
-    }
-
-    // Создание логгера для транспорта
-    logger := hclog.New(&hclog.LoggerOptions{
-        Name:  "raft-transport",
-        Level: hclog.Debug,
-    })
-
-    // Создание TCP транспорта для Raft
-    transport, err := raft.NewTCPTransportWithLogger(
-        bindAddr,      // Адрес для прослушивания
-        address,       // Разобранный адрес
-        3,             // MaxPool - максимальное количество соединений в пуле
-        10*time.Second, // Timeout - таймаут для операций
-        logger,        // Логгер
-    )
-    if err != nil {
-        return nil, err
-    }
-
-    return transport, nil
-}
+```java
+@OutputTimeUnit(TimeUnit.MICROSECONDS)
 ```
+**Строка 23**: Единицы вывода — микросекунды.
 
-### Функция GetClusterServers() - получение списка узлов кластера
-```go
-func (s *RStorage) GetClusterServers() ([]raft.Server, error) {
-    // Асинхронное получение конфигурации кластера
-    confugurationFuture := s.RaftNode.GetConfiguration()
-    
-    // Ожидание завершения операции и проверка ошибки
-    if err := confugurationFuture.Error(); err != nil {
-        log.Printf("[ERROR] Reading Raft configuration error: %+v", err)
-        return nil, err
-    }
-
-    // Возврат списка серверов в кластере
-    return confugurationFuture.Configuration().Servers, nil
-}
+```java
+@Warmup(iterations = 3, time = 1, timeUnit = TimeUnit.SECONDS)
 ```
+**Строка 24**: Прогрев: 3 итерации по 1 секунде. Даёт JIT-компилятору оптимизировать код.
 
-### Функция AddVoter() - добавление нового узла в кластер
-```go
-func (s *RStorage) AddVoter(address string) error {
-    log.Printf("[INFO] trying to add new voter at [%s] to the cluster", address)
-    
-    // Асинхронное добавление нового voter (голосующего узла) в кластер
-    // Параметры:
-    // - raft.ServerID(address) - ID нового узла (используется адрес)
-    // - raft.ServerAddress(address) - сетевой адрес нового узла
-    // - 0, 0 - индексы (устаревшие параметры, можно игнорировать)
-    addFuture := s.RaftNode.AddVoter(raft.ServerID(address), raft.ServerAddress(address), 0, 0)
-    
-    // Ожидание завершения и проверка ошибки
-    if err := addFuture.Error(); err != nil {
-        log.Printf("[ERROR] cant join to the cluster: %v", err)
-        return err
-    }
-    return nil
-}
-// Эта функция должна вызываться только на лидере!
+```java
+@Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
 ```
+**Строка 25**: Измерение: 5 итераций по 1 секунде.
 
-### Функция JoinCluster() - присоединение к кластеру
-```go
-func (s *RStorage) JoinCluster(leaderHTTPAddress string) error {
-    // Проверка: уже ли узел в кластере?
-    servers, err := s.GetClusterServers()
-    alreadyInCluster := (err == nil && len(servers) > 1)
-    if alreadyInCluster {
-        log.Printf("[INFO] Node already in the cluster, skipping /cluster/join/ POST request to the leader")
-        return nil  // Уже в кластере, ничего делать не нужно
-    }
-
-    // Создание JSON тела запроса с адресом этого узла
-    body, err := json.Marshal(map[string]string{"address": s.config.BindAddress})
-    if err != nil {
-        return err
-    }
-
-    // HTTP POST запрос к лидеру для присоединения
-    resp, err := http.Post(
-        fmt.Sprintf("http://%s/cluster/join/", leaderHTTPAddress),  // URL лидера
-        "application-type/json",  // Content-Type (опечатка: должно быть application/json)
-        bytes.NewReader(body),    // Тело запроса
-    )
-    if err != nil {
-        return err
-    }
-    
-    // Проверка статус кода ответа
-    if resp.StatusCode != 200 {
-        return fmt.Errorf("Leader status code is not 200: %v", resp.StatusCode)
-    }
-    defer resp.Body.Close()  // Закрытие тела ответа
-
-    return nil
-}
+```java
+@Fork(1)
 ```
+**Строка 26**: Количество форков JVM. 1 = один новый процесс для изоляции.
 
----
-
-# src/node/storage.go
-
-## Назначение
-**Реализация Key-Value хранилища и интерфейсов Raft FSM:**
-- Хранение данных (map[string]string)
-- Реализация FSM (Finite State Machine) для Raft
-- Применение команд из лога Raft
-- Создание и восстановление снимков состояния
-
-## Детальный разбор кода
-
-### Структура RStorage - основное хранилище
-```go
-type RStorage struct {
-    mutex    sync.Mutex      // Мьютекс для защиты от гонок данных
-    storage  map[string]string  // Само key-value хранилище (в памяти)
-    RaftNode *raft.Raft      // Указатель на экземпляр Raft
-    config   Config          // Конфигурация узла
-}
-// Эта структура реализует интерфейсы:
-// - raft.FSM (Finite State Machine)
-// - raft.FSMSnapshot (для снимков состояния)
+```java
+@State(Scope.Benchmark)
 ```
+**Строка 27**: Состояние класса общее для всех потоков одного бенчмарка.
 
-### Функция Get() - чтение значения
-```go
-func (s *RStorage) Get(key string) string {
-    return s.storage[key]  // Простое чтение из map
-}
-// ВАЖНО: Это операция чтения, не требует репликации
-// Можно вызывать на любом узле (не только на лидере)
-// Если ключа нет, вернется пустая строка ""
+```java
+public class EliasFanoBenchmark {
 ```
+**Строка 28**: Объявление класса бенчмарка.
 
-### Функция Set() - запись значения
-```go
-func (s *RStorage) Set(key string, value string) error {
-    // ВАЖНО: Только лидер может записывать данные!
-    if s.RaftNode.State() != raft.Leader {
-        return fmt.Errorf("Only leader can write to the storage")
-    }
+#### Параметры
 
-    // Блокировка мьютекса для защиты от гонок данных
-    s.mutex.Lock()
-    defer s.mutex.Unlock()  // Разблокировка при выходе из функции
-
-    // Создание команды для лога Raft
-    event := &logEvent{
-        Type:  "set",    // Тип операции
-        Key:   key,      // Ключ
-        Value: value,    // Значение
-    }
-    
-    // Сериализация команды в JSON
-    data, err := json.Marshal(event)
-    if err != nil {
-        return err
-    }
-
-    // Применение команды через Raft (асинхронная операция)
-    timeout := time.Second * 5
-    _ = s.RaftNode.Apply(data, timeout)
-    // Apply отправляет команду в лог Raft
-    // После того, как большинство узлов зафиксирует запись,
-    // команда будет применена на всех узлах через метод Apply() ниже
-
-    return nil
-}
+```java
+    @Param({"10000", "100000", "1000000", "10000000"})
+    public int size;
 ```
+**Строки 30-31**: Параметр размера. JMH запустит бенчмарк для каждого значения.
 
-### Структура logEvent - команда в логе
-```go
-type logEvent struct {
-    Type  string  // Тип операции ("set", может быть расширено "delete", "update" и т.д.)
-    Key   string  // Ключ для операции
-    Value string  // Значение (для операций записи)
-}
+```java
+    @Param({"dense", "sparse"})
+    public String density;
 ```
+**Строки 33-34**: Параметр плотности:
+- `dense` — маленькие промежутки (1-3)
+- `sparse` — большие промежутки (1-1000)
 
-### Функция Apply() - применение команд из лога Raft
-```go
-func (s *RStorage) Apply(logEntry *raft.Log) interface{} {
-    // Этот метод вызывается Raft для применения записей из лога
-    // Вызывается на ВСЕХ узлах после того, как запись зафиксирована
-    
-    log.Println("[DEBUG] Applying a new log entry to the store")
+#### Поля состояния
 
-    // Десериализация команды из лога
-    var event logEvent
-    if err := json.Unmarshal(logEntry.Data, &event); err != nil {
-        log.Println("[ERROR] Can't read Raft log event")
-    }
-
-    // Обработка команды "set"
-    if event.Type == "set" {
-        log.Printf("[DEBUG] set operation received key=%s value=%s", event.Key, event.Value)
-        
-        // Блокировка для безопасного изменения хранилища
-        s.mutex.Lock()
-        defer s.mutex.Unlock()
-        
-        // Применение операции: сохранение значения в хранилище
-        s.storage[event.Key] = event.Value
-        return nil
-    }
-
-    // Неизвестный тип операции
-    log.Printf("Unknown Raft log event type: %s", event.Type)
-    return nil
-}
-// ВАЖНО: Этот метод вызывается на ВСЕХ узлах в одинаковом порядке
-// Это гарантирует, что все узлы имеют одинаковое состояние
+```java
+    public List<Long> sequence;
+    public long[] naiveArray;
+    public EliasFanoCompact ef;
+    public NaiveSortedLongs naive;
+    public int[] randomIndices;
+    public long[] randomValues;
+    public long maxValue;
 ```
+**Строки 36-42**: Данные, подготавливаемые в setup():
+- `sequence` — исходная последовательность
+- `naiveArray` — копия для naive структуры
+- `ef`, `naive` — тестируемые структуры
+- `randomIndices` — случайные индексы для random access
+- `randomValues` — случайные значения для поиска
+- `maxValue` — максимальное значение
 
-### Структура fsmSnapshot - снимок состояния
-```go
-type fsmSnapshot struct {
-    storage map[string]string  // Копия всего хранилища в момент снимка
-}
+```java
+    private static final int RANDOM_OPS = 1000;
+    private static final long SEED = 42L;
 ```
+**Строки 44-45**: Константы:
+- 1000 операций в каждом бенчмарке
+- Фиксированный seed для воспроизводимости
 
-### Функция Snapshot() - создание снимка состояния
-```go
-func (s *RStorage) Snapshot() (raft.FSMSnapshot, error) {
-    // Raft периодически вызывает этот метод для создания снимка состояния
-    // Снимки используются для:
-    // - Быстрого восстановления узла
-    // - Уменьшения размера логов (старые логи можно удалить после снимка)
-    
-    log.Println("[DEBUG] Snapshot")
-    
-    // Блокировка для безопасного чтения
-    s.mutex.Lock()
-    defer s.mutex.Unlock()
+#### Метод setup
 
-    // Создание копии всего хранилища
-    storageCopy := map[string]string{}
-    for k, v := range s.storage {
-        storageCopy[k] = v  // Копирование каждого ключа-значения
-    }
-
-    // Возврат снимка
-    return &fsmSnapshot{storage: storageCopy}, nil
-}
+```java
+    @Setup(Level.Trial)
+    public void setup() {
 ```
+**Строки 47-48**: Выполняется один раз перед всеми измерениями (Level.Trial).
 
-### Функция Restore() - восстановление из снимка
-```go
-func (s *RStorage) Restore(serialized io.ReadCloser) error {
-    // Этот метод вызывается при восстановлении узла из снимка
-    // Например, когда узел перезапускается после падения
-    
-    log.Println("[DEBUG] Restore")
-    
-    // Десериализация снимка из потока данных
-    var snapshot fsmSnapshot
-    if err := json.NewDecoder(serialized).Decode(&snapshot); err != nil {
-        return err
-    }
-
-    // Восстановление состояния: замена всего хранилища данными из снимка
-    s.storage = snapshot.storage
-    return nil
-}
+```java
+        Random rnd = new Random(SEED);
+        sequence = new ArrayList<>(size);
 ```
+**Строки 49-50**: Инициализация генератора и списка.
 
-### Функция Persist() - сохранение снимка на диск
-```go
-func (f *fsmSnapshot) Persist(sink raft.SnapshotSink) error {
-    // Этот метод вызывается Raft для сохранения снимка на диск
-    // sink - это поток для записи данных снимка
-    
-    log.Println("[DEBUG] Persist")
-
-    // Функция для сериализации и записи снимка
-    err := func() error {
-        // Сериализация снимка в JSON
-        snapshotBytes, err := json.Marshal(f)
-        if err != nil {
-            return err
-        }
-
-        // Запись данных в поток
-        if _, err := sink.Write(snapshotBytes); err != nil {
-            return err
-        }
-
-        // Закрытие потока (сохранение на диск)
-        err = sink.Close()
-        if err != nil {
-            return err
-        }
-
-        return nil
-    }()
-
-    // Если произошла ошибка, отменяем снимок
-    if err != nil {
-        sink.Cancel()  // Отмена сохранения
-        return err
-    }
-
-    return nil
-}
-```
-
-### Функция Release() - освобождение ресурсов снимка
-```go
-func (f *fsmSnapshot) Release() {
-    // Этот метод вызывается после успешного сохранения снимка
-    // Используется для освобождения ресурсов (в нашем случае ничего не нужно)
-    log.Println("[DEBUG] Release")
-}
-```
-
----
-
-# src/server/http.go
-
-## Назначение
-**HTTP API сервер для работы с хранилищем:**
-- REST API для чтения и записи значений
-- API для присоединения узлов к кластеру
-- Роутинг через Gin framework
-
-## Детальный разбор кода
-
-### Структура joinData - данные для присоединения
-```go
-type joinData struct {
-    Address string `json:"address"`  // Raft адрес узла, который хочет присоединиться
-}
-// Используется в POST /cluster/join/
-```
-
-### Функция joinView() - обработчик присоединения узла
-```go
-func joinView(storage *node.RStorage) func(*gin.Context) {
-    // Возвращает функцию-обработчик для Gin роутера
-    // Это замыкание (closure), которое имеет доступ к storage
-    
-    view := func(c *gin.Context) {
-        // c - это контекст запроса от Gin
-        
-        // Парсинг JSON тела запроса
-        var data joinData
-        err := c.BindJSON(&data)
-        if err != nil {
-            log.Printf("[ERROR] Reading POST data error: %+v", err)
-            c.JSON(503, gin.H{})  // Возврат ошибки 503 Service Unavailable
-            return
-        }
-
-        // Добавление нового узла в кластер (только лидер может это сделать)
-        err = storage.AddVoter(data.Address)
-        if err != nil {
-            c.JSON(503, gin.H{})  // Ошибка добавления
+```java
+        long cur = 0;
+        if ("dense".equals(density)) {
+            for (int i = 0; i < size; i++) {
+                cur += rnd.nextInt(3) + 1;
+                sequence.add(cur);
+            }
         } else {
-            c.JSON(200, gin.H{})  // Успешное добавление
+            for (int i = 0; i < size; i++) {
+                cur += rnd.nextInt(1000) + 1;
+                sequence.add(cur);
+            }
+        }
+```
+**Строки 52-63**: Генерация последовательности в зависимости от density:
+- `dense`: шаг 1-3
+- `sparse`: шаг 1-1000
+
+```java
+        maxValue = sequence.get(size - 1);
+```
+**Строка 65**: Сохраняем максимум для генерации случайных значений поиска.
+
+```java
+        naiveArray = new long[size];
+        for (int i = 0; i < size; i++) {
+            naiveArray[i] = sequence.get(i);
+        }
+```
+**Строки 67-70**: Копирование в массив.
+
+```java
+        ef = new EliasFanoCompact(sequence);
+        naive = new NaiveSortedLongs(naiveArray);
+```
+**Строки 72-73**: Создание тестируемых структур.
+
+```java
+        randomIndices = new int[RANDOM_OPS];
+        for (int i = 0; i < RANDOM_OPS; i++) {
+            randomIndices[i] = rnd.nextInt(size);
+        }
+```
+**Строки 75-78**: Подготовка случайных индексов.
+
+```java
+        randomValues = new long[RANDOM_OPS];
+        for (int i = 0; i < RANDOM_OPS; i++) {
+            randomValues[i] = Math.abs(rnd.nextLong()) % (maxValue + 1);
         }
     }
-    return view
-}
-// Используется для: POST /cluster/join/
-// Пример запроса:
-// POST /cluster/join/
-// Body: {"address": "127.0.0.1:4002"}
 ```
+**Строки 80-84**: Подготовка случайных значений для поиска. `Math.abs` и `%` обеспечивают диапазон [0, maxValue].
 
-### Функция getKeyView() - получение значения по ключу
-```go
-func getKeyView(storage *node.RStorage) func(*gin.Context) {
-    view := func(c *gin.Context) {
-        // Получение ключа из URL параметра
-        key := c.Param("key")
-        // Например, для /keys/my-key/ параметр key = "my-key"
+#### Бенчмарки построения
+
+```java
+    @Benchmark
+    public EliasFanoCompact buildEliasFano() {
+        return new EliasFanoCompact(sequence);
+    }
+```
+**Строки 87-90**: Измерение времени создания Elias-Fano. Возвращаем результат, чтобы JIT не удалил код.
+
+```java
+    @Benchmark
+    public NaiveSortedLongs buildNaive() {
+        long[] arr = new long[size];
+        for (int i = 0; i < size; i++) {
+            arr[i] = sequence.get(i);
+        }
+        return new NaiveSortedLongs(arr);
+    }
+```
+**Строки 92-99**: Измерение времени создания naive структуры (включая копирование).
+
+#### Бенчмарки доступа
+
+```java
+    @Benchmark
+    public long randomAccessEliasFano() {
+        long sum = 0;
+        for (int idx : randomIndices) {
+            sum += ef.get(idx);
+        }
+        return sum;
+    }
+```
+**Строки 102-109**: 1000 случайных обращений к Elias-Fano. Суммируем для предотвращения оптимизаций.
+
+```java
+    @Benchmark
+    public long randomAccessNaive() {
+        long sum = 0;
+        for (int idx : randomIndices) {
+            sum += naive.get(idx);
+        }
+        return sum;
+    }
+```
+**Строки 111-118**: 1000 случайных обращений к массиву.
+
+```java
+    @Benchmark
+    public long sequentialAccessEliasFano() {
+        long sum = 0;
+        int n = ef.size();
+        for (int i = 0; i < n; i++) {
+            sum += ef.get(i);
+        }
+        return sum;
+    }
+```
+**Строки 120-128**: Последовательный обход всех элементов Elias-Fano.
+
+```java
+    @Benchmark
+    public long sequentialAccessNaive() {
+        long sum = 0;
+        int n = naiveArray.length;
+        for (int i = 0; i < n; i++) {
+            sum += naive.get(i);
+        }
+        return sum;
+    }
+```
+**Строки 130-138**: Последовательный обход массива.
+
+#### Бенчмарки поиска
+
+```java
+    @Benchmark
+    public int countLessThanEliasFano() {
+        int count = 0;
+        for (long val : randomValues) {
+            count += ef.countLessThan(val);
+        }
+        return count;
+    }
+```
+**Строки 141-148**: 1000 бинарных поисков в Elias-Fano.
+
+```java
+    @Benchmark
+    public int countLessThanNaive() {
+        int count = 0;
+        for (long val : randomValues) {
+            count += naive.countLessThan(val);
+        }
+        return count;
+    }
+```
+**Строки 150-157**: 1000 бинарных поисков в массиве.
+
+#### Метод main
+
+```java
+    public static void main(String[] args) throws RunnerException {
+        Options opt = new OptionsBuilder()
+                .include(EliasFanoBenchmark.class.getSimpleName())
+                .build();
+```
+**Строки 160-163**: Создание конфигурации JMH. `include` указывает какие бенчмарки запускать.
+
+```java
+        Collection<RunResult> results = new Runner(opt).run();
+```
+**Строка 165**: Запуск всех бенчмарков. Результаты сохраняются в коллекцию.
+
+```java
+        String header = String.format("%-35s %12s %10s %15s %s",
+                "Benchmark", "Size", "Density", "Score", "Units");
         
-        // Возврат значения в JSON формате
-        c.JSON(200, gin.H{
-            "value": storage.Get(key),  // Чтение из хранилища
-        })
-    }
-    return view
-}
-// Используется для: GET /keys/:key/
-// Пример: GET /keys/test-key/ → {"value": "test-value"}
+        StringBuilder sb = new StringBuilder();
+        sb.append(header).append("\n");
 ```
+**Строки 168-172**: Формирование заголовка таблицы результатов.
 
-### Структура setKeyData - данные для записи
-```go
-type setKeyData struct {
-    Value string `json:"value"`  // Значение для сохранения
-}
-```
-
-### Функция setKeyView() - установка значения
-```go
-func setKeyView(storage *node.RStorage) func(*gin.Context) {
-    view := func(c *gin.Context) {
-        // Получение ключа из URL
-        key := c.Param("key")
-        
-        // Парсинг JSON тела запроса
-        var data setKeyData
-        err := c.BindJSON(&data)
-        if err != nil {
-            log.Printf("[ERROR] Reading POST data error: %+v", err)
-            c.JSON(503, gin.H{})  // Ошибка парсинга
-            return
+```java
+        for (RunResult result : results) {
+            String benchmark = result.getPrimaryResult().getLabel()
+                    .replace("org.example.benchmark.EliasFanoBenchmark.", "");
+            double score = result.getPrimaryResult().getScore();
+            String unit = result.getPrimaryResult().getScoreUnit();
+            String density = result.getParams().getParam("density");
+            String size = result.getParams().getParam("size");
+            
+            String line = String.format("%-35s %12s %10s %15.3f %s",
+                    benchmark, size, density, score, unit);
+            sb.append(line).append("\n");
         }
+```
+**Строки 174-185**: Форматирование каждого результата:
+- Убираем длинный префикс из имени бенчмарка
+- Извлекаем параметры и результат
+- Форматируем в строку таблицы
 
-        // Запись в хранилище через Raft
-        err = storage.Set(key, data.Value)
-        if err != nil {
-            // Ошибка (например, узел не лидер)
-            c.JSON(503, gin.H{
-                "code":  "some_code",
-                "error": fmt.Sprintf("%+v", err),
-            })
-        } else {
-            // Успешная запись
-            c.JSON(200, gin.H{
-                "value": data.Value,  // Возврат сохраненного значения
-            })
+```java
+        System.out.println("\n" + sb);
+```
+**Строка 188**: Вывод в консоль.
+
+```java
+        try (PrintWriter writer = new PrintWriter(new FileWriter("benchmark-results.txt"))) {
+            writer.print(sb);
+        } catch (IOException e) {
+            System.err.println("Failed to write results: " + e.getMessage());
         }
     }
-    return view
-}
-// Используется для: POST /keys/:key/
-// Пример запроса:
-// POST /keys/my-key/
-// Body: {"value": "my-value"}
-// Ответ: {"value": "my-value"}
-```
-
-### Функция setupRouter() - настройка HTTP роутинга
-```go
-func setupRouter(raftNode *node.RStorage) *gin.Engine {
-    // Создание роутера Gin с настройками по умолчанию
-    router := gin.Default()
-    // gin.Default() включает:
-    // - Recovery middleware (восстановление после паники)
-    // - Logger middleware (логирование запросов)
-
-    // Регистрация маршрутов:
-    router.POST("/cluster/join/", joinView(raftNode))      // Присоединение узла
-    router.GET("/keys/:key/", getKeyView(raftNode))        // Чтение значения
-    router.POST("/keys/:key/", setKeyView(raftNode))       // Запись значения
-
-    return router
 }
 ```
-
-### Функция RunHTTPServer() - запуск HTTP сервера
-```go
-func RunHTTPServer(raftNode *node.RStorage) {
-    // Настройка роутера
-    router := setupRouter(raftNode)
-    
-    // Запуск HTTP сервера (блокирующий вызов)
-    router.Run()  // По умолчанию слушает на 0.0.0.0:8080
-    // После этого вызова программа будет обслуживать HTTP запросы
-    // до тех пор, пока не будет остановлена
-}
-```
+**Строки 191-196**: Сохранение в файл с обработкой ошибок.
 
 ---
 
-# src/server/http_test.go
+## 4. Алгоритмы и структуры данных
 
-## Назначение
-**Unit-тесты для HTTP API:**
-- Тестирование чтения значений
-- Тестирование записи через HTTP API
-- Использование httptest для имитации HTTP запросов
+### 4.1 Структура EliasFanoCompact
 
-## Детальный разбор кода
-
-### Инициализация тестового узла (функция init())
-```go
-func init() {
-    // init() вызывается один раз перед запуском всех тестов
-    raftNode = getLeaderNode()  // Создание тестового Raft узла
-}
-// Эта функция выполняется автоматически при импорте пакета для тестирования
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                        EliasFanoCompact                              │
+├─────────────────────────────────────────────────────────────────────┤
+│  Метаданные:                                                        │
+│    n = 5 (количество элементов)                                     │
+│    max = 15 (максимальное значение)                                 │
+│    L = 1 (бит на нижнюю часть)                                      │
+│    lowerMask = 0b1 = 1                                              │
+│    K = 512 (размер блока checkpoint'ов)                             │
+├─────────────────────────────────────────────────────────────────────┤
+│  lowerPacked: long[]                                                │
+│  ┌──────────────────────────────────────────────────────────────┐  │
+│  │ bit0 │ bit1 │ bit2 │ bit3 │ bit4 │ ... (пустые биты) ...    │  │
+│  │  1   │  1   │  0   │  0   │  1   │                          │  │
+│  └──────────────────────────────────────────────────────────────┘  │
+│  (всего n × L = 5 × 1 = 5 бит, упаковано в 1 long)                 │
+├─────────────────────────────────────────────────────────────────────┤
+│  upper: BitSet                                                      │
+│  ┌───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┐                │
+│  │ 0 │ 1 │ 0 │ 1 │ 0 │ 0 │ 1 │ 0 │ 0 │ 1 │ 0 │ 1 │                │
+│  └───┴───┴───┴───┴───┴───┴───┴───┴───┴───┴───┴───┘                │
+│    0   1   2   3   4   5   6   7   8   9  10  11                   │
+│  (позиция i-й единицы = hi[i] + i)                                  │
+├─────────────────────────────────────────────────────────────────────┤
+│  oneCheckpointPos: int[]                                            │
+│  ┌─────────┐                                                        │
+│  │ pos[0]=1│  (позиция 0-й единицы)                                │
+│  └─────────┘                                                        │
+│  (только 1 элемент, т.к. n < K)                                     │
+└─────────────────────────────────────────────────────────────────────┘
 ```
 
-### Функция setupNode() - создание тестового узла
-```go
-func setupNode() *node.RStorage {
-    // Использование временной директории (Windows-совместимо)
-    dataDir := filepath.Join(os.TempDir(), "test_node")
-    os.RemoveAll(dataDir)  // Очистка перед тестом (на случай предыдущих запусков)
+### 4.2 Пошаговый пример кодирования
 
-    // Конфигурация тестового узла
-    config := node.Config{
-        BindAddress:    "127.0.0.1:6666",  // Тестовый адрес
-        NodeIdentifier: "127.0.0.1:6666",  // ID узла
-        JoinAddress:    "127.0.0.1:6666",  // Не используется в тестах
-        DataDir:        dataDir,           // Временная директория
-        Bootstrap:      true,              // Создать новый кластер
-    }
-    
-    // Создание узла
-    storage, err := node.NewRStorage(&config)
-    if err != nil {
-        log.Panic(err)  // Паника при ошибке
-    }
-    return storage
-}
+**Входные данные**: последовательность [3, 5, 8, 12, 15]
+
+**Шаг 1: Вычисление параметров**
+```
+n = 5
+max = 15
+u = max + 1 = 16
+div = u / n = 16 / 5 = 3
+L = floor(log₂(3)) = 1
+lowerMask = (1 << 1) - 1 = 1 = 0b1
 ```
 
-### Функция performRequest() - имитация HTTP запроса
-```go
-func performRequest(r http.Handler, method, path string, body io.Reader) *httptest.ResponseRecorder {
-    // Создание HTTP запроса
-    req, _ := http.NewRequest(method, path, body)
-    req.Header.Set("Content-Type", "application/json")
-    
-    // ResponseRecorder - это mock для записи ответа сервера
-    w := httptest.NewRecorder()
-    
-    // Выполнение запроса (без реального HTTP сервера!)
-    r.ServeHTTP(w, req)
-    
-    return w  // Возврат записи ответа для проверки
-}
-// httptest позволяет тестировать HTTP handlers без запуска реального сервера
+**Шаг 2: Разбиение чисел**
+```
+value   binary    hi (v >> 1)   lo (v & 1)
+  3     0011          1             1
+  5     0101          2             1
+  8     1000          4             0
+ 12     1100          6             0
+ 15     1111          7             1
 ```
 
-### Функция assertValue() - проверка значения в ответе
-```go
-func assertValue(t *testing.T, w *httptest.ResponseRecorder, expectedValue string) {
-    // Проверка HTTP статус кода (должен быть 200 OK)
-    assert.Equal(t, http.StatusOK, w.Code, "Response code should be 200")
-
-    // Парсинг JSON ответа
-    var response map[string]string
-    json.Unmarshal([]byte(w.Body.String()), &response)
-    
-    // Извлечение значения
-    value, _ := response["value"]
-    
-    // Проверка соответствия ожидаемому значению
-    assert.Equal(t, expectedValue, value, "Values should be equal")
-}
+**Шаг 3: Запись нижних бит**
+```
+lowerPacked[0] = 0b10011 = 19
+                   ↑↑↑↑↑
+                   43210 (индексы бит)
+                   
+Биты: [1, 1, 0, 0, 1] для элементов [0, 1, 2, 3, 4]
 ```
 
-### Функция getLeaderNode() - получение узла-лидера
-```go
-func getLeaderNode() *node.RStorage {
-    // Создание нового узла
-    raftNode := setupNode()
-    startedAt := time.Now().Unix()
-    
-    // Ожидание, пока узел станет лидером
-    for true == true {
-        if raftNode.RaftNode.State() == raft.Leader {
-            break  // Узел стал лидером - выходим
-        }
-        
-        time.Sleep(time.Millisecond * 100)  // Пауза 100мс
-        
-        // Таймаут: если за 5 секунд узел не стал лидером - паника
-        if time.Now().Unix()-startedAt > 5 {
-            log.Panicln("Node can't become a leader!")
-        }
-    }
-    return raftNode
-}
-// Для одиночного узла он автоматически становится лидером
-// Но нужно подождать завершения процесса выборов
+**Шаг 4: Запись верхних бит**
+```
+i=0: pos = hi + i = 1 + 0 = 1  → upper.set(1)
+i=1: pos = hi + i = 2 + 1 = 3  → upper.set(3)
+i=2: pos = hi + i = 4 + 2 = 6  → upper.set(6)
+i=3: pos = hi + i = 6 + 3 = 9  → upper.set(9)
+i=4: pos = hi + i = 7 + 4 = 11 → upper.set(11)
+
+Результат: 0 1 0 1 0 0 1 0 0 1 0 1
+           0 1 2 3 4 5 6 7 8 9 10 11
 ```
 
-### Тест TestGetValue() - тест чтения значений
-```go
-func TestGetValue(t *testing.T) {
-    // Получение роутера
-    router := setupRouter(raftNode)
-    testKey := "test-key"
-    testValue := "test-value"
-    url := fmt.Sprintf("/keys/%s/", testKey)
-
-    // Шаг 1: Проверка, что хранилище пустое
-    assert.Equal(t, "", raftNode.Get(testKey), "KV storage must be empty before the test")
-
-    // Шаг 2: GET запрос для пустого ключа (должен вернуть пустую строку)
-    w := performRequest(router, "GET", url, nil)
-    assertValue(t, w, "")
-
-    // Шаг 3: Запись значения напрямую через Raft (не через HTTP)
-    err := raftNode.Set(testKey, testValue)
-    assert.Nil(t, err, "Can't write to the node")
-    time.Sleep(time.Millisecond * 100)  // Ждем применения команды
-    
-    // Шаг 4: GET запрос снова (должен вернуть записанное значение)
-    w = performRequest(router, "GET", url, nil)
-    assertValue(t, w, testValue)
-}
-// Тест проверяет:
-// 1. Пустое хранилище возвращает пустую строку
-// 2. После записи через Raft значение доступно через HTTP API
+**Шаг 5: Создание checkpoint'ов**
+```
+oneCheckpointPos[0] = 1 (позиция 0-й единицы)
+(т.к. n=5 < K=512, только один checkpoint)
 ```
 
-### Тест TestSetValueViaHTTP() - тест записи через HTTP
-```go
-func TestSetValueViaHTTP(t *testing.T) {
-    router := setupRouter(raftNode)
-    testKey := "test-key2"
-    testValue := "test-value2"
-    url := fmt.Sprintf("/keys/%s/", testKey)
+### 4.3 Пошаговый пример декодирования
 
-    // Шаг 1: Проверка, что ключ не существует
-    assert.Equal(t, "", raftNode.Get(testKey), "KV storage must be empty before the test")
+**Задача**: получить элемент с индексом 2 (должно быть 8)
 
-    // Шаг 2: GET запрос (должен вернуть пустую строку)
-    w := performRequest(router, "GET", url, nil)
-    assertValue(t, w, "")
-
-    // Шаг 3: POST запрос для записи значения
-    jsonStr := []byte(fmt.Sprintf("{\"value\": \"%s\"}", testValue))
-    w = performRequest(router, "POST", url, bytes.NewBuffer(jsonStr))
-
-    time.Sleep(time.Millisecond * 100)  // Ждем применения через Raft
-
-    // Шаг 4: GET запрос снова (должен вернуть записанное значение)
-    w = performRequest(router, "GET", url, nil)
-    assertValue(t, w, testValue)
-}
-// Тест проверяет:
-// 1. Запись через HTTP API работает корректно
-// 2. Записанное значение становится доступным для чтения
+**Шаг 1: select1(2)**
 ```
+block = 2 / 512 = 0
+offset = 2 % 512 = 2
+pos = oneCheckpointPos[0] = 1
+
+Ищем 2 единицы после позиции 1:
+  t=0: pos = nextSetBit(2) = 3
+  t=1: pos = nextSetBit(4) = 6
+
+Результат: select1(2) = 6
+```
+
+**Шаг 2: Восстановление hi**
+```
+hi = pos - i = 6 - 2 = 4
+```
+
+**Шаг 3: readLower(2)**
+```
+bitPos = 2 * 1 = 2
+word = 2 / 64 = 0
+shift = 2 % 64 = 2
+
+v = lowerPacked[0] >>> 2 = 0b10011 >>> 2 = 0b100 = 4
+lo = v & lowerMask = 4 & 1 = 0
+```
+
+**Шаг 4: Сборка значения**
+```
+value = (hi << L) | lo = (4 << 1) | 0 = 8 ✓
+```
+
+### 4.4 Пошаговый пример бинарного поиска
+
+**Задача**: countLessThan(10) для [3, 5, 8, 12, 15]
+
+```
+Начало: lo=0, hi=5
+
+Итерация 1:
+  mid = (0 + 5) / 2 = 2
+  get(2) = 8
+  8 < 10 → lo = 3
+
+Итерация 2:
+  mid = (3 + 5) / 2 = 4
+  get(4) = 15
+  15 >= 10 → hi = 4
+
+Итерация 3:
+  mid = (3 + 4) / 2 = 3
+  get(3) = 12
+  12 >= 10 → hi = 3
+
+Итерация 4:
+  lo = 3, hi = 3 → выход из цикла
+
+Результат: 3 (элементы 3, 5, 8 меньше 10)
+```
+
+### 4.5 Сравнение сложности операций
+
+| Операция | Elias-Fano | Naive (long[]) |
+|----------|------------|----------------|
+| Построение | O(n) | O(n) |
+| get(i) | O(K) | O(1) |
+| countLessThan(x) | O(K × log n) | O(log n) |
+| Память | O(n) бит ≈ 2n | O(n × 64) бит |
+| Итерация | O(n × K) | O(n) |
 
 ---
 
-## Общая архитектура взаимодействия
+## 5. Примеры использования
 
+### 5.1 Базовое использование
+
+```java
+import org.example.EliasFanoCompact;
+import java.util.List;
+import java.util.Arrays;
+
+public class Example {
+    public static void main(String[] args) {
+        // Создание из списка
+        List<Long> data = Arrays.asList(3L, 5L, 8L, 12L, 15L);
+        EliasFanoCompact ef = new EliasFanoCompact(data);
+        
+        // Доступ по индексу
+        long value = ef.get(2);  // 8
+        
+        // Поиск
+        int count = ef.countLessThan(10L);  // 3
+        
+        // Статистика
+        System.out.println("Элементов: " + ef.size());
+        System.out.println("Максимум: " + ef.max());
+        System.out.println("Бит на элемент: " + ef.lowerBitsCount());
+        System.out.println("Размер (байт): " + ef.approxBytes());
+    }
+}
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                        main.go                               │
-│  - Парсит аргументы                                         │
-│  - Создает node.NewRStorage()                              │
-│  - Запускает server.RunHTTPServer()                        │
-└────────────┬────────────────────────────────────────────────┘
-             │
-             ├─────────────────┬──────────────────┐
-             │                 │                  │
-             ▼                 ▼                  ▼
-    ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-    │  node.go     │  │ storage.go   │  │  http.go     │
-    │              │  │              │  │              │
-    │ - Raft init  │  │ - KV store   │  │ - HTTP API   │
-    │ - Transport  │  │ - FSM        │  │ - Routing    │
-    │ - Join       │  │ - Snapshots  │  │ - Handlers   │
-    └──────────────┘  └──────────────┘  └──────────────┘
+
+### 5.2 Итерация по всем элементам
+
+```java
+EliasFanoCompact ef = new EliasFanoCompact(data);
+
+// Стандартный цикл
+for (int i = 0; i < ef.size(); i++) {
+    long value = ef.get(i);
+    // обработка value
+}
+
+// Или через Stream (создаём свой)
+long sum = java.util.stream.IntStream.range(0, ef.size())
+    .mapToLong(ef::get)
+    .sum();
 ```
 
-## Потоки данных
+### 5.3 Выбор между Elias-Fano и массивом
 
-1. **Запись значения:**
-   ```
-   HTTP POST → http.go (setKeyView) → storage.Set() → Raft.Apply() 
-   → Raft репликация → storage.Apply() (на всех узлах) → обновление map
-   ```
+```java
+public interface SortedLongSequence {
+    long get(int i);
+    int size();
+    int countLessThan(long x);
+}
 
-2. **Чтение значения:**
-   ```
-   HTTP GET → http.go (getKeyView) → storage.Get() → чтение из map
-   ```
+public static SortedLongSequence create(List<Long> data, boolean optimizeMemory) {
+    if (optimizeMemory) {
+        return new EliasFanoWrapper(new EliasFanoCompact(data));
+    } else {
+        long[] arr = data.stream().mapToLong(Long::longValue).toArray();
+        return new NaiveWrapper(new NaiveSortedLongs(arr));
+    }
+}
+```
 
-3. **Присоединение узла:**
-   ```
-   HTTP POST /cluster/join/ → http.go (joinView) → storage.AddVoter() 
-   → Raft.AddVoter() → добавление в кластер
-   ```
+**Когда использовать Elias-Fano**:
+- Миллионы элементов
+- Память ограничена
+- Доступ нечастый или последовательный
+- Данные читаются с диска
+
+**Когда использовать массив**:
+- Частый случайный доступ
+- Память не ограничена
+- Критична максимальная скорость
+
+---
+
+## 6. Результаты бенчмарков
+
+### 6.1 Интерпретация результатов
+
+Формат вывода:
+```
+Benchmark                            Size    Density           Score Units
+buildEliasFano                      10000      dense         123.456 us/op
+```
+
+- **Benchmark** — имя теста
+- **Size** — количество элементов
+- **Density** — плотность данных (dense/sparse)
+- **Score** — среднее время выполнения
+- **Units** — единицы (us/op = микросекунды на операцию)
+
+### 6.2 Ожидаемые соотношения
+
+| Операция | Ожидаемое соотношение EF/Naive |
+|----------|--------------------------------|
+| build | 2-5× медленнее |
+| randomAccess | 10-100× медленнее |
+| sequentialAccess | 50-200× медленнее |
+| countLessThan | 5-20× медленнее |
+
+### 6.3 Влияние плотности
+
+| Параметр | Dense | Sparse |
+|----------|-------|--------|
+| L (бит на элемент) | 0-1 | 8-10 |
+| Память EF | минимальная | умеренная |
+| Сжатие vs naive | 30-50× | 5-10× |
+
+### 6.4 Когда Elias-Fano выигрывает
+
+1. **Большие данные не в RAM**: когда данные не помещаются в память, компактность важнее скорости доступа
+
+2. **Cache-bound системы**: меньший размер → лучше cache hit rate
+
+3. **Distributed системы**: меньше данных передавать по сети
+
+4. **Персистентное хранение**: меньше места на диске, быстрее чтение
+
+### 6.5 Рекомендации
+
+| Сценарий | Рекомендация |
+|----------|--------------|
+| < 100K элементов | Используйте массив |
+| 100K - 10M элементов | Зависит от частоты доступа |
+| > 10M элементов | Рассмотрите Elias-Fano |
+| Критична latency | Используйте массив |
+| Критична память | Используйте Elias-Fano |
+
+---
+
+## Литература
+
+1. **Elias, P. (1974)**. "Efficient Storage and Retrieval by Content and Address of Static Files". *Journal of the ACM*.
+
+2. **Fano, R. (1971)**. "On the Number of Bits Required to Implement an Associative Memory". *MIT Project MAC Report*.
+
+3. **Vigna, S. (2013)**. "Quasi-Succinct Indices". *WSDM '13*.
+
+4. **Ottaviano, G. & Venturini, R. (2014)**. "Partitioned Elias-Fano Indexes". *SIGIR '14*.
